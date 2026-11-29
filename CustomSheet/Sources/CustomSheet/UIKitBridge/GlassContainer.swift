@@ -217,15 +217,42 @@ final class GlassContainerView: UIView {
 nonisolated(unsafe) private var verticalSafeAreaStripKey: UInt8 = 0
 
 @MainActor
+final class SheetSafeAreaContext {
+    weak var glassContainer: UIView?
+    weak var hostedView: UIView?
+    var finalBottomPadding: CGFloat = 0
+}
+
+@MainActor
+enum VerticalSafeAreaBottomMode {
+    case none
+    case zero
+    case lockedNavigation
+    case lockedViewController
+    case lockedScrollView
+    case lockedToolbar
+}
+
+@MainActor
 private final class VerticalSafeAreaStripConfig: NSObject {
     var stripTop: Bool
-    var stripBottom: Bool
-    var preserveKeyboard: Bool
+    var bottomMode: VerticalSafeAreaBottomMode
+    weak var context: SheetSafeAreaContext?
+    weak var navigationController: UINavigationController?
+    weak var viewController: UIViewController?
 
-    init(stripTop: Bool, stripBottom: Bool, preserveKeyboard: Bool) {
+    init(
+        stripTop: Bool,
+        bottomMode: VerticalSafeAreaBottomMode,
+        context: SheetSafeAreaContext?,
+        navigationController: UINavigationController? = nil,
+        viewController: UIViewController? = nil
+    ) {
         self.stripTop = stripTop
-        self.stripBottom = stripBottom
-        self.preserveKeyboard = preserveKeyboard
+        self.bottomMode = bottomMode
+        self.context = context
+        self.navigationController = navigationController
+        self.viewController = viewController
     }
 }
 
@@ -256,7 +283,7 @@ private final class SheetKeyboardTracker {
         }
     }
 
-    func bottomOverlap(for view: UIView) -> CGFloat {
+    func bottomOverlap(for view: UIView, finalBottomPadding: CGFloat) -> CGFloat {
         guard !screenFrame.isEmpty,
               let window = view.window,
               let screen = window.windowScene?.screen else {
@@ -265,8 +292,8 @@ private final class SheetKeyboardTracker {
         let kbInWindow = window.convert(screenFrame, from: screen.coordinateSpace)
         let intersected = kbInWindow.intersection(window.bounds)
         guard !intersected.isNull, intersected.height > 0 else { return 0 }
-        let viewInWindow = view.convert(view.bounds, to: window)
-        return max(0, min(viewInWindow.maxY, window.bounds.maxY) - intersected.minY)
+        let restingMaxY = window.bounds.maxY - finalBottomPadding
+        return max(0, restingMaxY - intersected.minY)
     }
 }
 
@@ -274,11 +301,26 @@ private final class SheetKeyboardTracker {
 enum SheetVerticalSafeAreaStripper {
     nonisolated(unsafe) private static var swizzledClasses: Set<ObjectIdentifier> = []
 
-    static func attach(to view: UIView, stripTop: Bool, stripBottom: Bool, preserveKeyboard: Bool) {
+    static func attach(
+        to view: UIView,
+        stripTop: Bool,
+        bottomMode: VerticalSafeAreaBottomMode,
+        context: SheetSafeAreaContext?,
+        navigationController: UINavigationController? = nil,
+        viewController: UIViewController? = nil
+    ) {
         if let existing = objc_getAssociatedObject(view, &verticalSafeAreaStripKey) as? VerticalSafeAreaStripConfig {
             existing.stripTop = stripTop
-            existing.stripBottom = stripBottom
-            existing.preserveKeyboard = preserveKeyboard
+            existing.bottomMode = bottomMode
+            if let context {
+                existing.context = context
+            }
+            if let navigationController {
+                existing.navigationController = navigationController
+            }
+            if let viewController {
+                existing.viewController = viewController
+            }
             return
         }
         _ = SheetKeyboardTracker.shared
@@ -287,43 +329,132 @@ enum SheetVerticalSafeAreaStripper {
             &verticalSafeAreaStripKey,
             VerticalSafeAreaStripConfig(
                 stripTop: stripTop,
-                stripBottom: stripBottom,
-                preserveKeyboard: preserveKeyboard
+                bottomMode: bottomMode,
+                context: context,
+                navigationController: navigationController,
+                viewController: viewController
             ),
             .OBJC_ASSOCIATION_RETAIN_NONATOMIC
         )
         swizzleIfNeeded(type(of: view))
     }
 
-    static func attachNavigationDescendants(in rootController: UIViewController) {
+    static func attachNavigationDescendants(in rootController: UIViewController, context: SheetSafeAreaContext? = nil) {
         if let nav = rootController as? UINavigationController {
-            attachToNavigationController(nav)
+            attachToNavigationController(nav, context: context)
             return
         }
         for child in rootController.children {
-            attachNavigationDescendants(in: child)
+            attachNavigationDescendants(in: child, context: context)
         }
     }
 
-    static func attachToNavigationController(_ nav: UINavigationController) {
+    static func attachToNavigationController(_ nav: UINavigationController, context: SheetSafeAreaContext? = nil) {
+        let resolvedContext = context ?? nav.viewIfLoaded.flatMap { findContext(for: $0) }
         if let navView = nav.viewIfLoaded {
-            attach(to: navView, stripTop: false, stripBottom: true, preserveKeyboard: true)
-            attachScrollViews(in: navView)
+            attach(
+                to: navView,
+                stripTop: false,
+                bottomMode: .lockedNavigation,
+                context: resolvedContext,
+                navigationController: nav
+            )
+            attachToolbars(in: navView, nav: nav, context: resolvedContext)
+            attachScrollViews(in: navView, nav: nav, vc: nil, context: resolvedContext)
         }
         for vc in nav.viewControllers {
             if let vcView = vc.viewIfLoaded {
-                attach(to: vcView, stripTop: false, stripBottom: true, preserveKeyboard: true)
+                attach(
+                    to: vcView,
+                    stripTop: false,
+                    bottomMode: .lockedViewController,
+                    context: resolvedContext,
+                    navigationController: nav,
+                    viewController: vc
+                )
+                attachScrollViews(in: vcView, nav: nav, vc: vc, context: resolvedContext)
             }
         }
     }
 
-    private static func attachScrollViews(in root: UIView) {
-        if root is UIScrollView {
-            attach(to: root, stripTop: false, stripBottom: true, preserveKeyboard: true)
+    private static func findContext(for view: UIView) -> SheetSafeAreaContext? {
+        var current: UIView? = view
+        while let node = current {
+            if let config = objc_getAssociatedObject(node, &verticalSafeAreaStripKey) as? VerticalSafeAreaStripConfig,
+               let context = config.context {
+                return context
+            }
+            current = node.superview
+        }
+        return nil
+    }
+
+    private static func attachToolbars(in root: UIView, nav: UINavigationController, context: SheetSafeAreaContext?) {
+        if root is UIToolbar {
+            attach(
+                to: root,
+                stripTop: false,
+                bottomMode: .lockedToolbar,
+                context: context,
+                navigationController: nav
+            )
         }
         for subview in root.subviews {
-            attachScrollViews(in: subview)
+            attachToolbars(in: subview, nav: nav, context: context)
         }
+    }
+
+    private static func attachScrollViews(
+        in root: UIView,
+        nav: UINavigationController,
+        vc: UIViewController?,
+        context: SheetSafeAreaContext?
+    ) {
+        if root is UIScrollView {
+            attach(
+                to: root,
+                stripTop: false,
+                bottomMode: .lockedScrollView,
+                context: context,
+                navigationController: nav,
+                viewController: vc
+            )
+        }
+        for subview in root.subviews {
+            attachScrollViews(in: subview, nav: nav, vc: vc, context: context)
+        }
+    }
+
+    private static func restingBottomSafeArea(for view: UIView, context: SheetSafeAreaContext?) -> CGFloat {
+        guard let window = view.window else { return 0 }
+        let finalBottomPadding = context?.finalBottomPadding ?? 0
+        return max(0, window.safeAreaInsets.bottom - finalBottomPadding)
+    }
+
+    private static func lockedViewControllerBottom(
+        for view: UIView,
+        nav: UINavigationController?,
+        vc: UIViewController?,
+        context: SheetSafeAreaContext?
+    ) -> CGFloat {
+        let finalBottomPadding = context?.finalBottomPadding ?? 0
+        let restingBottom = restingBottomSafeArea(for: view, context: context)
+        let kbOverlap = SheetKeyboardTracker.shared.bottomOverlap(for: view, finalBottomPadding: finalBottomPadding)
+        let additionalBottom = vc?.additionalSafeAreaInsets.bottom ?? 0
+
+        var toolbarCoverage: CGFloat = 0
+        if let nav,
+           !nav.isToolbarHidden,
+           let navView = nav.viewIfLoaded,
+           let toolbar = nav.toolbar,
+           toolbar.superview != nil,
+           !toolbar.isHidden,
+           toolbar.frame.height > 0 {
+            let toolbarMinYInNav = navView.convert(CGPoint(x: 0, y: toolbar.bounds.minY), from: toolbar).y
+            toolbarCoverage = max(0, navView.bounds.maxY - toolbarMinYInNav)
+        }
+
+        return max(restingBottom + additionalBottom, toolbarCoverage, kbOverlap)
     }
 
     private static func swizzleIfNeeded(_ viewClass: UIView.Type) {
@@ -350,12 +481,66 @@ enum SheetVerticalSafeAreaStripper {
                     if config.stripTop {
                         insets.top = 0
                     }
-                    if config.stripBottom {
-                        if config.preserveKeyboard {
-                            let kbOverlap = SheetKeyboardTracker.shared.bottomOverlap(for: view)
-                            insets.bottom = kbOverlap > 0 ? min(insets.bottom, kbOverlap) : 0
+                    switch config.bottomMode {
+                    case .none:
+                        break
+                    case .zero:
+                        insets.bottom = 0
+                    case .lockedNavigation:
+                        let finalBottomPadding = config.context?.finalBottomPadding ?? 0
+                        let restingBottom = restingBottomSafeArea(for: view, context: config.context)
+                        let kbOverlap = SheetKeyboardTracker.shared.bottomOverlap(
+                            for: view,
+                            finalBottomPadding: finalBottomPadding
+                        )
+                        insets.bottom = max(restingBottom, kbOverlap)
+                    case .lockedViewController:
+                        insets.bottom = lockedViewControllerBottom(
+                            for: view,
+                            nav: config.navigationController,
+                            vc: config.viewController,
+                            context: config.context
+                        )
+                    case .lockedToolbar:
+                        let restingBottom = restingBottomSafeArea(for: view, context: config.context)
+                        if let navView = config.navigationController?.viewIfLoaded,
+                           view.isDescendant(of: navView) {
+                            let maxYInNav = navView.convert(CGPoint(x: 0, y: view.bounds.maxY), from: view).y
+                            let distanceFromNavBottom = max(0, navView.bounds.maxY - maxYInNav)
+                            insets.bottom = max(0, restingBottom - distanceFromNavBottom)
                         } else {
-                            insets.bottom = 0
+                            insets.bottom = restingBottom
+                        }
+                    case .lockedScrollView:
+                        let refBottom: CGFloat
+                        let refView: UIView?
+                        if let vc = config.viewController, let vcView = vc.viewIfLoaded, view.isDescendant(of: vcView) {
+                            refView = vcView
+                            refBottom = lockedViewControllerBottom(
+                                for: vcView,
+                                nav: config.navigationController,
+                                vc: vc,
+                                context: config.context
+                            )
+                        } else if let nav = config.navigationController, let navView = nav.viewIfLoaded, view.isDescendant(of: navView) {
+                            refView = navView
+                            let finalBottomPadding = config.context?.finalBottomPadding ?? 0
+                            let restingBottom = restingBottomSafeArea(for: navView, context: config.context)
+                            let kbOverlap = SheetKeyboardTracker.shared.bottomOverlap(
+                                for: navView,
+                                finalBottomPadding: finalBottomPadding
+                            )
+                            refBottom = max(restingBottom, kbOverlap)
+                        } else {
+                            refView = nil
+                            refBottom = restingBottomSafeArea(for: view, context: config.context)
+                        }
+                        if let refView {
+                            let maxYInRef = refView.convert(CGPoint(x: 0, y: view.bounds.maxY), from: view).y
+                            let distanceFromRefBottom = max(0, refView.bounds.maxY - maxYInRef)
+                            insets.bottom = max(0, refBottom - distanceFromRefBottom)
+                        } else {
+                            insets.bottom = refBottom
                         }
                     }
                 }
@@ -374,9 +559,25 @@ enum SheetVerticalSafeAreaStripper {
 final class SheetHostingController<Content: View>: UIHostingController<Content> {}
 
 final class GlassHostContainerController: UIViewController {
-    weak var glassContainer: GlassContainerView?
-    weak var hostedView: UIView?
+    weak var glassContainer: GlassContainerView? {
+        didSet {
+            safeAreaContext.glassContainer = glassContainer
+        }
+    }
+    weak var hostedView: UIView? {
+        didSet {
+            safeAreaContext.hostedView = hostedView
+        }
+    }
     weak var hostingViewController: UIViewController?
+    let safeAreaContext = SheetSafeAreaContext()
+    var finalBottomPadding: CGFloat = 0 {
+        didSet {
+            guard abs(oldValue - finalBottomPadding) > 0.5 else { return }
+            safeAreaContext.finalBottomPadding = finalBottomPadding
+            hostedView?.setNeedsLayout()
+        }
+    }
     var horizontalExpansion: CGFloat = 0 {
         didSet {
             guard oldValue != horizontalExpansion else { return }
@@ -423,7 +624,10 @@ final class GlassHostContainerController: UIViewController {
             hostedView.frame = targetFrame
         }
         if let hostingViewController {
-            SheetVerticalSafeAreaStripper.attachNavigationDescendants(in: hostingViewController)
+            SheetVerticalSafeAreaStripper.attachNavigationDescendants(
+                in: hostingViewController,
+                context: safeAreaContext
+            )
         }
         if !isApplyingSetup,
            containerBounds.height > 0,
@@ -455,6 +659,7 @@ public struct GlassContainer<Content: View>: UIViewControllerRepresentable {
     var resetGlassEffect: Int = 0
     var fixedContentHeight: CGFloat = 0
     var horizontalContentExpansion: CGFloat = 0
+    var finalBottomPadding: CGFloat = 0
     var glassRef: GlassContainerRef? = nil
     var onLiveHeightChange: ((CGFloat) -> Void)? = nil
     private let content: Content
@@ -470,6 +675,7 @@ public struct GlassContainer<Content: View>: UIViewControllerRepresentable {
         resetGlassEffect: Int = 0,
         fixedContentHeight: CGFloat = 0,
         horizontalContentExpansion: CGFloat = 0,
+        finalBottomPadding: CGFloat = 0,
         onLiveHeightChange: ((CGFloat) -> Void)? = nil,
         @ViewBuilder content: @escaping () -> Content
     ) {
@@ -484,6 +690,7 @@ public struct GlassContainer<Content: View>: UIViewControllerRepresentable {
             resetGlassEffect: resetGlassEffect,
             fixedContentHeight: fixedContentHeight,
             horizontalContentExpansion: horizontalContentExpansion,
+            finalBottomPadding: finalBottomPadding,
             glassRef: nil,
             onLiveHeightChange: onLiveHeightChange,
             content: content
@@ -501,6 +708,7 @@ public struct GlassContainer<Content: View>: UIViewControllerRepresentable {
         resetGlassEffect: Int = 0,
         fixedContentHeight: CGFloat = 0,
         horizontalContentExpansion: CGFloat = 0,
+        finalBottomPadding: CGFloat = 0,
         glassRef: GlassContainerRef? = nil,
         onLiveHeightChange: ((CGFloat) -> Void)? = nil,
         @ViewBuilder content: @escaping () -> Content
@@ -515,6 +723,7 @@ public struct GlassContainer<Content: View>: UIViewControllerRepresentable {
         self.resetGlassEffect = resetGlassEffect
         self.fixedContentHeight = fixedContentHeight
         self.horizontalContentExpansion = horizontalContentExpansion
+        self.finalBottomPadding = finalBottomPadding
         self.glassRef = glassRef
         self.onLiveHeightChange = onLiveHeightChange
         self.content = content()
@@ -522,6 +731,7 @@ public struct GlassContainer<Content: View>: UIViewControllerRepresentable {
     
     public func makeUIViewController(context: Context) -> UIViewController {
         let controller = GlassHostContainerController()
+        controller.safeAreaContext.finalBottomPadding = finalBottomPadding
         
         let glassContainer = GlassContainerView()
         glassContainer.cornerRadii = radii
@@ -543,8 +753,8 @@ public struct GlassContainer<Content: View>: UIViewControllerRepresentable {
         SheetVerticalSafeAreaStripper.attach(
             to: hosting.view,
             stripTop: true,
-            stripBottom: true,
-            preserveKeyboard: false
+            bottomMode: .zero,
+            context: controller.safeAreaContext
         )
         
         glassContainer.contentView.addSubview(hosting.view)
@@ -552,6 +762,7 @@ public struct GlassContainer<Content: View>: UIViewControllerRepresentable {
         controller.glassContainer = glassContainer
         controller.hostedView = hosting.view
         controller.hostingViewController = hosting
+        controller.finalBottomPadding = finalBottomPadding
         controller.fixedContentHeight = fixedContentHeight
         controller.horizontalExpansion = horizontalContentExpansion
         controller.onLiveHeightChange = onLiveHeightChange
@@ -573,6 +784,7 @@ public struct GlassContainer<Content: View>: UIViewControllerRepresentable {
         if let hostController = uiViewController as? GlassHostContainerController {
             hostController.isApplyingSetup = true
             hostController.onLiveHeightChange = onLiveHeightChange
+            hostController.finalBottomPadding = finalBottomPadding
             hostController.fixedContentHeight = fixedContentHeight
             hostController.horizontalExpansion = horizontalContentExpansion
             hostController.isApplyingSetup = false

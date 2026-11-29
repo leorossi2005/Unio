@@ -328,6 +328,7 @@ struct CustomSheet<Content: View>: View {
                         isDragging: manager.isDragging,
                         fixedContentHeight: largeLive,
                         horizontalContentExpansion: (fold.hasHinge && (fold.isClosed || fold.splitScreen.isSplit)) ? 4 : 0,
+                        finalBottomPadding: currentFinalPadding.bottom,
                         glassRef: glassRef,
                         onLiveHeightChange: nil
                     ) {
