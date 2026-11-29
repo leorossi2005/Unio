@@ -39,6 +39,19 @@ public class DatePickerCache {
     public var currentYear: String = ""
     
     private var activeDatesCache: [Date: Double] = [:]
+    private var cachedLocaleIdentifier: String? = nil
+    private var cachedFirstWeekday: Int? = nil
+
+    private func invalidateIfCalendarChanged(localeIdentifier: String, firstWeekday: Int) {
+        if cachedLocaleIdentifier != localeIdentifier || cachedFirstWeekday != firstWeekday {
+            monthGrids = [:]
+            academicWeeks = []
+            additionalWeek = []
+            currentYear = ""
+            cachedLocaleIdentifier = localeIdentifier
+            cachedFirstWeekday = firstWeekday
+        }
+    }
     
     public func updateActivities(dates: [Date: Double]) {
         self.activeDatesCache = dates        
@@ -64,6 +77,11 @@ public class DatePickerCache {
     }
     
     public func generateMonthGrid(for date: Date, monthName: String) async {
+        let currentCalendar = Calendar.autoupdatingCurrent
+        let localeIdentifier = currentCalendar.locale?.identifier ?? ""
+        let firstWeekday = currentCalendar.firstWeekday
+        invalidateIfCalendarChanged(localeIdentifier: localeIdentifier, firstWeekday: firstWeekday)
+
         let cacheKey = "\(monthName)-\(date.yearSymbol)"
         guard monthGrids[cacheKey] == nil else { return }
         
@@ -73,8 +91,8 @@ public class DatePickerCache {
             guard let monthInterval = calendar.dateInterval(of: .month, for: date) else { return [] }
             let startOfMonth = monthInterval.start
             
-            let firstWeekday = calendar.component(.weekday, from: startOfMonth)
-            let startOffset = (firstWeekday + 5) % 7
+            let startWeekday = calendar.component(.weekday, from: startOfMonth)
+            let startOffset = (startWeekday - calendar.firstWeekday + 7) % 7
             
             let startDate = calendar.date(byAdding: .day, value: -startOffset, to: startOfMonth) ?? startOfMonth
             
@@ -95,13 +113,19 @@ public class DatePickerCache {
             }
         }.value
         
+        guard cachedLocaleIdentifier == localeIdentifier, cachedFirstWeekday == firstWeekday else { return }
         self.monthGrids[cacheKey] = cells
     }
     
     public func generateAcademicWeeks(selectedYear: String) async {
+        let currentCalendar = Calendar.autoupdatingCurrent
+        let localeIdentifier = currentCalendar.locale?.identifier ?? ""
+        let firstWeekday = currentCalendar.firstWeekday
+        invalidateIfCalendarChanged(localeIdentifier: localeIdentifier, firstWeekday: firstWeekday)
+
         guard currentYear != selectedYear, let yearInt = Int(selectedYear) else { return }
         
-        (self.academicWeeks, self.additionalWeek) = await Task.detached(priority: .userInitiated) {
+        let (weeks, extraWeek): ([[FractionDay]], [FractionDay]) = await Task.detached(priority: .userInitiated) {
             let startAcademicYear = Date(year: yearInt, month: 10, day: 1)
             let endAcademicYear = Date(year: yearInt + 1, month: 9, day: 30)
             
@@ -131,6 +155,9 @@ public class DatePickerCache {
             return (allWeeks, extraWeek)
         }.value
         
+        guard cachedLocaleIdentifier == localeIdentifier, cachedFirstWeekday == firstWeekday else { return }
+        self.academicWeeks = weeks
+        self.additionalWeek = extraWeek
         self.currentYear = selectedYear
     }
 }

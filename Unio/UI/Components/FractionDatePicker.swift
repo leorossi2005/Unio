@@ -90,6 +90,7 @@ struct FractionDatePickerView: View {
 
 struct FractionDatePickerContainer: View {
     @Environment(UserSettings.self) var settings
+    @Environment(\.calendar) private var calendar
     var viewModel = DatePickerCache.shared
     @Binding var selectedWeek: Date
     
@@ -113,7 +114,7 @@ struct FractionDatePickerContainer: View {
                 }
             }
             .tabViewStyle(.page(indexDisplayMode: .never))
-            .task(id: settings.selectedYear) {
+            .task(id: "\(settings.selectedYear)-\(calendar.firstWeekday)-\(calendar.locale?.identifier ?? "")") {
                 await viewModel.generateAcademicWeeks(selectedYear: settings.selectedYear)
                 internalIndex = targetIndex(for: selectedWeek)
             }

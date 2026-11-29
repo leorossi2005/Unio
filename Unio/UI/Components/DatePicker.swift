@@ -77,7 +77,7 @@ struct DatePicker: View, Equatable {
         }
         .frame(maxWidth: 328, maxHeight: .infinity)
         .ignoresSafeArea()
-        .task(id: date) {
+        .task(id: "\(date.timeIntervalSinceReferenceDate)-\(calendar.firstWeekday)-\(calendar.locale?.identifier ?? "")") {
             await viewModel.generateMonthGrid(for: date, monthName: monthName)
         }
     }

@@ -23,6 +23,7 @@ struct CalendarView: View {
     @State private var coordinator = CalendarCoordinator()
     @State private var viewModel = CalendarViewModel()
     @State private var deferredResetTask: Task<Void, Never>? = nil
+    @State private var pendingNoticesCheckTask: Task<Void, Never>? = nil
     
     private var selectedWeekBinding: Binding<Date> {
         Binding(
@@ -476,27 +477,32 @@ struct CalendarView: View {
             }
             
             deferredResetTask?.cancel()
+            pendingNoticesCheckTask?.cancel()
+            pendingNoticesCheckTask = nil
             let shouldDeferReset = (oldValue == .large) && !didTriggerSettingsReload
             if shouldDeferReset {
                 deferredResetTask = Task { @MainActor in
                     try? await Task.sleep(for: .seconds(0.5))
                     guard !Task.isCancelled, sheetRouter.manager.selectedDetent != .large else { return }
                     sheetRouter.resetToCalendar()
+                    checkPendingNotices()
                 }
             } else {
                 deferredResetTask = nil
                 sheetRouter.resetToCalendar()
-            }
-            
-            if oldValue == .large {
-                Task { @MainActor in
-                    try? await Task.sleep(for: .seconds(0.3))
-                    checkPendingNotices()
+                if oldValue == .large {
+                    pendingNoticesCheckTask = Task { @MainActor in
+                        try? await Task.sleep(for: .seconds(0.3))
+                        guard !Task.isCancelled else { return }
+                        checkPendingNotices()
+                    }
                 }
             }
         } else {
             deferredResetTask?.cancel()
             deferredResetTask = nil
+            pendingNoticesCheckTask?.cancel()
+            pendingNoticesCheckTask = nil
         }
     }
     
