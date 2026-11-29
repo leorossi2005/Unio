@@ -241,7 +241,7 @@ public class CalendarViewModel {
             }
             
             if activeMinutes > 0 {
-                activeActivities[daily.date] = Double(activeMinutes) / 60.0
+                activeActivities[daily.localStartOfDay(in: Calendar.autoupdatingCurrent)] = Double(activeMinutes) / 60.0
             }
             
             return DailySchedule(date: daily.date, events: validEvents)
@@ -301,11 +301,12 @@ public class CalendarViewModel {
     }
     
     public func events(for date: Date) -> [CalendarItem]? {
-        let normalizedDate = Calendar.current.startOfDay(for: date)
-        let lessons = schedule.first(where: { $0.date == normalizedDate })?.events ?? []
+        let localCalendar = Calendar.autoupdatingCurrent
+        let targetDay = SolarDay(date: date, in: localCalendar)
+        let lessons = schedule.first(where: { $0.solarDay == targetDay })?.events ?? []
         
-        let startOfDay = Calendar.current.startOfDay(for: date)
-        let endOfDay = Calendar.current.date(byAdding: DateComponents(day: 1, second: -1), to: startOfDay) ?? startOfDay
+        let startOfDay = localCalendar.startOfDay(for: date)
+        let endOfDay = localCalendar.date(byAdding: DateComponents(day: 1, second: -1), to: startOfDay) ?? startOfDay
         
         let dailyPersonalEvents = CommitmentsManager.shared.personalEvents.filter { 
             $0.startTime >= startOfDay && $0.startTime <= endOfDay 

@@ -72,8 +72,42 @@ public struct Lesson: Codable, Equatable, Sendable, Identifiable {
     }
 }
 
+public struct SolarDay: Hashable, Equatable, Sendable {
+    public let year: Int
+    public let month: Int
+    public let day: Int
+
+    public init(year: Int, month: Int, day: Int) {
+        self.year = year
+        self.month = month
+        self.day = day
+    }
+
+    public init(date: Date, in calendar: Calendar) {
+        let comps = calendar.dateComponents([.year, .month, .day], from: date)
+        self.year = comps.year ?? 0
+        self.month = comps.month ?? 0
+        self.day = comps.day ?? 0
+    }
+}
+
 public struct DailySchedule: Codable, Equatable, Sendable, Identifiable {
     public var id: Date { date }
     public let date: Date
     public let events: [Lesson]
+
+    public static let romeCalendar: Calendar = {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "Europe/Rome") ?? .current
+        return calendar
+    }()
+
+    public var solarDay: SolarDay {
+        SolarDay(date: date, in: Self.romeCalendar)
+    }
+
+    public func localStartOfDay(in calendar: Calendar = .autoupdatingCurrent) -> Date {
+        let comps = Self.romeCalendar.dateComponents([.year, .month, .day], from: date)
+        return calendar.date(from: DateComponents(year: comps.year, month: comps.month, day: comps.day)) ?? date
+    }
 }

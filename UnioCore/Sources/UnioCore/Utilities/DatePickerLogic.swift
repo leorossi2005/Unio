@@ -38,41 +38,68 @@ public class DatePickerCache {
     public var additionalWeek: [FractionDay] = []
     public var currentYear: String = ""
     
-    private var activeDatesCache: [Date: Double] = [:]
+    private var activeDatesByDay: [SolarDay: Double] = [:]
     private var cachedLocaleIdentifier: String? = nil
     private var cachedFirstWeekday: Int? = nil
+    private var cachedTimeZoneIdentifier: String? = nil
 
-    private func invalidateIfCalendarChanged(localeIdentifier: String, firstWeekday: Int) {
-        if cachedLocaleIdentifier != localeIdentifier || cachedFirstWeekday != firstWeekday {
+    private func invalidateIfCalendarChanged(
+        localeIdentifier: String,
+        firstWeekday: Int,
+        timeZoneIdentifier: String
+    ) {
+        if cachedLocaleIdentifier != localeIdentifier ||
+            cachedFirstWeekday != firstWeekday ||
+            cachedTimeZoneIdentifier != timeZoneIdentifier {
             monthGrids = [:]
             academicWeeks = []
             additionalWeek = []
             currentYear = ""
             cachedLocaleIdentifier = localeIdentifier
             cachedFirstWeekday = firstWeekday
+            cachedTimeZoneIdentifier = timeZoneIdentifier
+        }
+    }
+
+    private func applyActivities(
+        to cells: [CalendarCell],
+        using datesByDay: [SolarDay: Double],
+        calendar: Calendar
+    ) -> [CalendarCell] {
+        cells.map { cell in
+            let cellDay = SolarDay(date: cell.date, in: calendar)
+            if let quantity = datesByDay[cellDay] {
+                return CalendarCell(
+                    dayNumber: cell.dayNumber,
+                    isCurrentMonth: cell.isCurrentMonth,
+                    hasActivity: true,
+                    activityQuantity: quantity,
+                    date: cell.date
+                )
+            } else {
+                return CalendarCell(
+                    dayNumber: cell.dayNumber,
+                    isCurrentMonth: cell.isCurrentMonth,
+                    hasActivity: false,
+                    activityQuantity: 0.0,
+                    date: cell.date
+                )
+            }
         }
     }
     
     public func updateActivities(dates: [Date: Double]) {
-        self.activeDatesCache = dates        
-        let calendar = Calendar.current
+        let calendar = Calendar.autoupdatingCurrent
+        var byDay: [SolarDay: Double] = [:]
+        byDay.reserveCapacity(dates.count)
+        for (date, quantity) in dates {
+            byDay[SolarDay(date: date, in: calendar)] = quantity
+        }
+        self.activeDatesByDay = byDay
         
         for monthKey in monthGrids.keys {
-            guard var cells = monthGrids[monthKey] else { continue }
-            
-            for i in 0..<cells.count {
-                let cellNormalizedDate = calendar.startOfDay(for: cells[i].date)
-                
-                if let quantity = dates[cellNormalizedDate] {
-                    cells[i].hasActivity = true
-                    cells[i].activityQuantity = quantity
-                } else {
-                    cells[i].hasActivity = false
-                    cells[i].activityQuantity = 0.0
-                }
-            }
-            
-            monthGrids[monthKey] = cells
+            guard let cells = monthGrids[monthKey] else { continue }
+            monthGrids[monthKey] = applyActivities(to: cells, using: byDay, calendar: calendar)
         }
     }
     
@@ -80,12 +107,18 @@ public class DatePickerCache {
         let currentCalendar = Calendar.autoupdatingCurrent
         let localeIdentifier = currentCalendar.locale?.identifier ?? ""
         let firstWeekday = currentCalendar.firstWeekday
-        invalidateIfCalendarChanged(localeIdentifier: localeIdentifier, firstWeekday: firstWeekday)
+        let timeZoneIdentifier = currentCalendar.timeZone.identifier
+        invalidateIfCalendarChanged(
+            localeIdentifier: localeIdentifier,
+            firstWeekday: firstWeekday,
+            timeZoneIdentifier: timeZoneIdentifier
+        )
 
         let cacheKey = "\(monthName)-\(date.yearSymbol)"
         guard monthGrids[cacheKey] == nil else { return }
         
-        let cells: [CalendarCell] = await Task.detached(priority: .userInitiated) { [activeDatesCache] in
+        let snapshotActivities = activeDatesByDay
+        let cells: [CalendarCell] = await Task.detached(priority: .userInitiated) { [snapshotActivities] in
             let calendar = Calendar.autoupdatingCurrent
             
             guard let monthInterval = calendar.dateInterval(of: .month, for: date) else { return [] }
@@ -99,29 +132,40 @@ public class DatePickerCache {
             return (0..<42).compactMap { offset -> CalendarCell? in
                 guard let cellDate = calendar.date(byAdding: .day, value: offset, to: startDate) else { return nil }
                 
-                let normalizedDate = calendar.startOfDay(for: cellDate)
+                let cellDay = SolarDay(date: cellDate, in: calendar)
                 let isCurrentMonth = calendar.isDate(cellDate, equalTo: startOfMonth, toGranularity: .month)
                 let dayValue = calendar.component(.day, from: cellDate)
+                let quantity = snapshotActivities[cellDay]
                 
                 return CalendarCell(
                     dayNumber: "\(dayValue)",
                     isCurrentMonth: isCurrentMonth,
-                    hasActivity: activeDatesCache[normalizedDate] != nil,
-                    activityQuantity: activeDatesCache[normalizedDate] ?? 0,
+                    hasActivity: quantity != nil,
+                    activityQuantity: quantity ?? 0,
                     date: cellDate
                 )
             }
         }.value
         
-        guard cachedLocaleIdentifier == localeIdentifier, cachedFirstWeekday == firstWeekday else { return }
-        self.monthGrids[cacheKey] = cells
+        guard cachedLocaleIdentifier == localeIdentifier,
+              cachedFirstWeekday == firstWeekday,
+              cachedTimeZoneIdentifier == timeZoneIdentifier else { return }
+        let finalCells = activeDatesByDay == snapshotActivities
+            ? cells
+            : applyActivities(to: cells, using: activeDatesByDay, calendar: Calendar.autoupdatingCurrent)
+        self.monthGrids[cacheKey] = finalCells
     }
     
     public func generateAcademicWeeks(selectedYear: String) async {
         let currentCalendar = Calendar.autoupdatingCurrent
         let localeIdentifier = currentCalendar.locale?.identifier ?? ""
         let firstWeekday = currentCalendar.firstWeekday
-        invalidateIfCalendarChanged(localeIdentifier: localeIdentifier, firstWeekday: firstWeekday)
+        let timeZoneIdentifier = currentCalendar.timeZone.identifier
+        invalidateIfCalendarChanged(
+            localeIdentifier: localeIdentifier,
+            firstWeekday: firstWeekday,
+            timeZoneIdentifier: timeZoneIdentifier
+        )
 
         guard currentYear != selectedYear, let yearInt = Int(selectedYear) else { return }
         
@@ -155,7 +199,9 @@ public class DatePickerCache {
             return (allWeeks, extraWeek)
         }.value
         
-        guard cachedLocaleIdentifier == localeIdentifier, cachedFirstWeekday == firstWeekday else { return }
+        guard cachedLocaleIdentifier == localeIdentifier,
+              cachedFirstWeekday == firstWeekday,
+              cachedTimeZoneIdentifier == timeZoneIdentifier else { return }
         self.academicWeeks = weeks
         self.additionalWeek = extraWeek
         self.currentYear = selectedYear
